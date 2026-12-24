@@ -1,0 +1,126 @@
+name: MU - Build & Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mu-android-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Lay ma nguon repo MU
+        uses: actions/checkout@v4
+
+      - name: Tu dong giai nen goi source neu co (mu-s6-android-main.zip / MU-update.zip)
+        run: |
+          CHANGED=0
+          if [ -f "mu-s6-android-main.zip" ]; then
+            mkdir -p _tmp_base
+            unzip -oq mu-s6-android-main.zip -d _tmp_base
+            if [ -d "_tmp_base/mu-s6-android-main" ]; then
+              cp -rn _tmp_base/mu-s6-android-main/* . 2>/dev/null || true
+              cp -rn _tmp_base/mu-s6-android-main/.[!.]* . 2>/dev/null || true
+            else
+              cp -rn _tmp_base/* . 2>/dev/null || true
+            fi
+            rm -rf _tmp_base mu-s6-android-main.zip
+            CHANGED=1
+          fi
+          for Z in MU-update.zip MU-repo-upgrade.zip MU-new-repo.zip; do
+            if [ -f "$Z" ]; then
+              unzip -oq "$Z"
+              rm -f "$Z"
+              CHANGED=1
+            fi
+          done
+          if [ "$CHANGED" -eq 1 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A -f
+            git commit -m "Khoi tao/cap nhat ma nguon MU tu dong" || true
+            git push || true
+          fi
+
+      - name: Kiem tra cau truc project
+        run: |
+          for req in build.sh settings.gradle app/build.gradle; do
+            if [ ! -f "$req" ]; then
+              echo "::error::Thieu file $req. Hay upload mu-s6-android-main.zip vao thu muc goc repo MU de Actions tu giai nen."
+              exit 1
+            fi
+          done
+
+      - name: Cai Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Cai Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build native C++ (libgame.so)
+        run: bash build.sh
+
+      - name: Build Android APK
+        run: set -o pipefail; gradle :app:assembleDebug --no-daemon 2>&1 | tee gradle_build.log
+
+      - name: Ky APK (dung KEYSTORE_B64 neu co, neu chua co thi dung debug key)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ]; then
+            echo "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/mu.p12"
+            SIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+            "$SIGNER" sign --ks "$RUNNER_TEMP/mu.p12" --ks-type PKCS12 --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEYSTORE_PASS" "$APK"
+            "$SIGNER" verify --print-certs "$APK"
+          else
+            echo "::notice::Chua dat KEYSTORE_B64/KEYSTORE_PASS, tam xuat APK ky bang debug key de test ngay."
+          fi
+          cp "$APK" MU-latest.apk
+          sha256sum MU-latest.apk > SHA256SUMS.txt
+
+      - name: Phat hanh thang len GitHub Releases (bam tai 1 cham)
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "MU Android APK (Bản mới nhất)"
+          body: |
+            Bản build tự động từ repo **MU** (commit `${{ github.sha }}`).
+            - Bấm **`MU-latest.apk`** bên dưới để tải và cài thẳng lên điện thoại.
+            - Mở app lần đầu sẽ tự tải bộ dữ liệu chuẩn Season 6 (**~436 MB**) từ GitHub Releases (có dự phòng Google Drive).
+          files: |
+            MU-latest.apk
+            SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Luu artifact APK du phong
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MU-apk
+          path: MU-latest.apk
+
+      - name: Luu log neu loi
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MU-errors
+          path: |
+            s6_build_errors.txt
+            gradle_build.log
